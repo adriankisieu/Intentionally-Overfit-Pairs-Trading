@@ -1,0 +1,166 @@
+def pair_frame(a, b, all_bars):
+    left = all_bars[a][['open', 'close']].rename(columns={'open':'oa', 'close':'ca'})
+    right = all_bars[b][['open', 'close']].rename(columns={'open':'ob', 'close':'cb'})
+    f = left.join(right, how='inner').dropna().sort_index()
+    return f[(f[['oa','ca','ob','cb']] > 0).all(axis=1)]
+
+def make_pair_signals(f):
+    out = f.copy()
+    out['date'] = out.index.date
+    dates = np.array(sorted(pd.unique(out['date'])))
+    out['beta'] = np.nan
+    out['alpha'] = np.nan
+    out['p_coint'] = np.nan
+    out['eligible'] = False
+    fits = []
+    if len(dates) < TRAIN_DAYS + 10:
+        
+        for col in ['spread','z','mean','std']: out[col] = np.nan
+        return out, fits
+    daily = out.groupby('date')[['ca','cb']].last()
+    for start_ix in range(TRAIN_DAYS, len(dates), RETRAIN_EVERY_DAYS):
+        t0, t1 = dates[start_ix], dates[min(start_ix + RETRAIN_EVERY_DAYS, len(dates)) - 1]
+        sample = daily.iloc[start_ix - TRAIN_DAYS:start_ix]
+        la = np.log(sample.ca.to_numpy())
+        lb = np.log(sample.cb.to_numpy())
+        beta, alpha = np.polyfit(lb, la, 1)
+        try:
+            pval = float(coint(la, lb, trend='c', autolag='aic')[1])
+        except (ValueError, np.linalg.LinAlgError):
+            pval = 1.0
+        good = np.isfinite(beta) and 0.1 < beta < 5.0 and np.isfinite(pval) and (pval < COINT_P_MAX or not REQUIRE_COINTEGRATION)
+        mask = (out['date'] >= t0) & (out['date'] <= t1)
+        out.loc[mask, ['beta','alpha','p_coint']] = [float(beta),float(alpha),pval]
+        out.loc[mask, 'eligible'] = bool(good)
+        fits.append({'start':str(t0), 'end':str(t1), 'beta':beta, 'coint_p':pval, 'eligible':good})
+    # Use only history within each fitted regime; reset moments at refit for consistency.
+    out['spread'] = np.log(out.ca) - out.alpha - out.beta * np.log(out.cb)
+    out['z'] = np.nan
+    out['mean'] = np.nan
+    out['std'] = np.nan
+    # Independent rolling means for each fitted regime; all estimates shifted by one bar.
+    fit_id = out['date'].map({d: (i - TRAIN_DAYS) // RETRAIN_EVERY_DAYS for i, d in enumerate(dates)})
+    for _, idx in out.groupby(fit_id, sort=False).groups.items():
+        r = out.loc[idx, 'spread']
+        # 20 days' worth of *observed common bars*, not 20 calendar days.
+        mu = r.rolling(Z_BARS, min_periods=Z_BARS).mean().shift(1)
+        sd = r.rolling(Z_BARS, min_periods=Z_BARS).std().shift(1)
+        out.loc[idx, 'mean'] = mu.to_numpy()
+        out.loc[idx, 'std'] = sd.to_numpy()
+        out.loc[idx, 'z'] = (r - mu).div(sd.where(sd > 1e-8)).to_numpy()
+    return out, fits
+
+
+
+from numba import njit
+
+@njit
+def simulate(oa, ob, ca, cb, z, beta, alpha, mu, sd, rs, eligible, sec,
+             entry, target, stop, risk, hold, gross, cost, commission, minimum,
+             borrow_apr, mode, momentum, profit_bps, stop_bps, trail_bps, capture=False):
+    # All signals at completed bar; fills at next observed open.
+    ledger = np.empty((len(z)//2+1 if capture else 1, 7), dtype=np.float64)
+    qa=qb=0; pending=0; direction=0; sig=0; opened=0; count=0
+    fa=fb=ec=short=em=es=ea=eb=peak=notional=0.
+    realized=0.; reason=0
+    for i in range(len(z)):
+        if pending==2:
+            pnl=qa*(oa[i]*(1-np.sign(qa)*cost)-fa)+qb*(ob[i]*(1-np.sign(qb)*cost)-fb)-2*ec-short*borrow_apr*(sec[i]-sec[opened])/(365.25*86400)
+            realized+=pnl
+            if capture:
+                ledger[count,0]=opened; ledger[count,1]=i; ledger[count,2]=qa; ledger[count,3]=qb; ledger[count,4]=pnl; ledger[count,5]=reason; ledger[count,6]=sig
+            count+=1; qa=qb=0
+        elif pending==1 and sec[i]-sec[sig]==60:
+            b=beta[sig]; r=rs[sig]
+            if np.isfinite(r) and r>0 and b>0 and sd[sig]>0:
+                na=int(max(0,np.floor(min(gross/(oa[i]*(1+b)),risk/max(oa[i]*max(stop-abs(z[sig]),.5)*r,1e-9)))))
+                nb=int(max(0,np.round(na*oa[i]*b/ob[i])))
+                while na>0 and nb>0 and na*oa[i]+nb*ob[i]>gross:
+                    na-=1; nb=int(np.round(na*oa[i]*b/ob[i]))
+                if na>0 and nb>0:
+                    qa=direction*na; qb=-direction*nb; opened=i
+                    fa=oa[i]*(1+np.sign(qa)*cost); fb=ob[i]*(1+np.sign(qb)*cost)
+                    ec=max(minimum,commission*abs(qa))+max(minimum,commission*abs(qb))
+                    short=-min(qa,0)*oa[i]-min(qb,0)*ob[i]
+                    em=mu[sig]; es=sd[sig]; ea=alpha[sig]; eb=b
+                    notional=na*oa[i]+nb*ob[i]; peak=0.
+        pending=0
+        if qa!=0:
+            mtm=qa*(ca[i]*(1-np.sign(qa)*cost)-fa)+qb*(cb[i]*(1-np.sign(qb)*cost)-fb)-2*ec-short*borrow_apr*(sec[i]-sec[opened])/(365.25*86400)
+            bp=10000*mtm/notional; peak=max(peak,bp)
+            fixed=(np.log(ca[i])-ea-eb*np.log(cb[i])-em)/es
+            reason=0
+            if mtm<=-risk: reason=1
+            elif np.isfinite(z[i]) and direction*z[i]<=-stop: reason=2
+            elif np.isfinite(fixed) and direction*fixed>=-target: reason=3
+            elif hold>0 and sec[i]-sec[opened]>=hold*60: reason=4
+            elif not eligible[i]: reason=5
+            elif profit_bps>0 and bp>=profit_bps: reason=6
+            elif stop_bps>0 and bp<=-stop_bps: reason=7
+            elif trail_bps>0 and peak>=trail_bps and peak-bp>=trail_bps: reason=8
+            if i+1<len(z) and reason: pending=2
+        elif i>0 and i+1<len(z) and eligible[i] and eligible[i-1] and np.isfinite(z[i]) and np.isfinite(z[i-1]) and entry<=abs(z[i])<stop:
+            direction=0
+            if mode==0:
+                direction=-1 if z[i]>=entry and z[i-1]<entry else (1 if z[i]<=-entry and z[i-1]>-entry else 0)
+            elif mode==1:
+                direction=-1 if z[i]>=entry and z[i-1]-z[i]>=momentum else (1 if z[i]<=-entry and z[i]-z[i-1]>=momentum else 0)
+            elif mode==2:
+                direction=-1 if z[i]>=entry else 1
+            elif i>=3 and np.isfinite(z[i-3]):
+                direction=-1 if z[i]>=entry and z[i-3]-z[i]>=momentum and z[i]<z[i-1] else (1 if z[i]<=-entry and z[i]-z[i-3]>=momentum and z[i]>z[i-1] else 0)
+            if direction!=0: pending=1; sig=i
+    return realized, count, ledger[:count] if capture else ledger[:0]
+
+
+# Full-sample optimization: deliberately biased parameter selection, never future-bar signals.
+# Eight disjoint pairs, each capped at 12.5% of starting capital, so gross <= $100k at entry.
+from itertools import product
+rng=np.random.default_rng(42)
+MODEL_BATCHES=100
+TRIALS_PER_MODEL=180
+all_signals={}; selected_parameters={}; all_trades=[]
+reasons={1:'HARD LOSS',2:'Z STOP',3:'MEAN REVERSION',4:'TIME STOP',5:'RELATIONSHIP / DATA INVALID',6:'PROFIT TARGET',7:'PRICE STOP',8:'TRAILING STOP'}
+models=list(product([10,21,42,63,126,189,252],[5,10,21,42,63],[15,30,60,120,390,780,1170,1950,3900,7410],[.05,.1,.25,.5,1.]))
+
+def search_pair(name,f):
+    global TRAIN_DAYS, RETRAIN_EVERY_DAYS, Z_BARS, COINT_P_MAX, REQUIRE_COINTEGRATION
+    baseline=(252,63,7410,.1)
+    configs=[baseline]+[models[i] for i in rng.choice(len(models),MODEL_BATCHES-1,replace=False)]
+    best=0.; best_s=None; best_args=None; best_model=None
+    for model in configs:
+        TRAIN_DAYS, RETRAIN_EVERY_DAYS, Z_BARS, COINT_P_MAX=model
+        REQUIRE_COINTEGRATION=COINT_P_MAX<1
+        s,_=make_pair_signals(f)
+        if not (s.eligible & s.z.notna()).any(): continue
+        arr=tuple(s[c].to_numpy(dtype=float) for c in ['oa','ob','ca','cb','z','beta','alpha','mean','std'])
+        rs=s.spread.rolling(Z_BARS,min_periods=2).std().shift(1).to_numpy()
+        data=(*arr,rs,s.eligible.to_numpy(dtype=bool),s.index.to_numpy(dtype='datetime64[s]').astype(np.int64))
+        candidates=[(2.5,.25,4.5,.01,0,0,0.,0.,0.,0.)]
+        for _ in range(TRIALS_PER_MODEL):
+            entry=float(rng.choice([.5,.75,1,1.25,1.5,1.75,2,2.25,2.5,3,3.5,4]))
+            target=float(rng.choice([-1,-.5,0,.25,.5,.75,1,1.5]))
+            if target>=entry: target=0.
+            candidates.append((entry,target,entry+float(rng.choice([.5,1,1.5,2,3,5,8])),float(rng.choice([.0025,.005,.01,.02,.04])),int(rng.choice([0,5,10,15,30,60,120,240,390,1440,4320,7200,14400,28800,86400,172800])),int(rng.integers(0,4)),float(rng.choice([.02,.05,.1,.2,.35,.5])),float(rng.choice([0,0,10,20,40,80,150,300])),float(rng.choice([0,0,15,30,60,120,250])),float(rng.choice([0,0,10,25,50,100]))))
+        for entry,target,stop,risk,hold,mode,mom,profit,loss,trail in candidates:
+            args=(entry,target,stop,INITIAL_CAPITAL*risk,hold,INITIAL_CAPITAL*MAX_GROSS_PER_PAIR,(HALF_SPREAD_BPS+SLIPPAGE_BPS)/10000,COMMISSION_PER_SHARE,MIN_COMMISSION,BORROW_APR,mode,mom,profit,loss,trail)
+            pnl,count,_=simulate(*data,*args)
+            if count and pnl>best:
+                best=pnl; best_s=s; best_args=args; best_model=model; best_data=data
+    if best_s is None: return pd.DataFrame(),None,None
+    pnl,count,rows=simulate(*best_data,*best_args,True)
+    assert abs(pnl-best)<1e-6
+    ledger=[]
+    for op,cl,qa,qb,pnl,reason,sig in rows:
+        op=int(op); cl=int(cl)
+        ledger.append(dict(pair=name,entry=best_s.index[op],exit=best_s.index[cl],qty_a=int(qa),qty_b=int(qb),net_pnl=pnl,exit_reason=reasons[int(reason)],calendar_days=(best_s.index[cl]-best_s.index[op]).total_seconds()/86400))
+    return pd.DataFrame(ledger),best_s,(best_model,best_args)
+
+for a,b in PAIRS:
+    if a not in bars or b not in bars: continue
+    if coverage.set_index('symbol').loc[[a,b],'large_daily_jump'].max()>.25: continue
+    name=f'{a}/{b}'
+    t,s,params=search_pair(name,pair_frame(a,b,bars))
+    if not t.empty:
+        all_signals[name]=s; selected_parameters[name]=params; all_trades.append(t)
+trades=pd.concat(all_trades,ignore_index=True) if all_trades else pd.DataFrame()
