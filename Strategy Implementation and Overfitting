@@ -1,3 +1,103 @@
+# Run once if needed:
+# %pip install databento pandas numpy statsmodels numba
+
+from pathlib import Path
+from getpass import getpass
+import math
+import warnings
+import numpy as np
+import pandas as pd
+from statsmodels.tsa.stattools import coint
+
+PAIRS = [
+    ('KO', 'PEP'), ('XOM', 'CVX'), ('V', 'MA'), ('HD', 'LOW'),
+    ('JPM', 'BAC'), ('UPS', 'FDX'), ('DUK', 'SO'), ('DAL', 'UAL')
+]
+SYMBOLS = sorted({s for pair in PAIRS for s in pair})
+DATASET = 'XNAS.ITCH'
+START = '2018-05-01'
+END = '2023-03-28'           # exclusive
+DATA_FILE = Path.home() / "Downloads/pairs_1min_XNAS_2018_2023.dbn.zst"
+INITIAL_CAPITAL = 100_000.0
+MAX_GROSS_PER_PAIR = 0.125 # at most $12,500 gross per pair; eight pairs <= $100k gross
+RISK_PER_TRADE = 0.01    # hard loss threshold $500 per trade, NOT guaranteed by gaps
+ENTRY_Z = 2.5
+TAKE_PROFIT_Z = 0.25
+STOP_Z = 4.5
+Z_DAYS = 19              # trailing *completed* one-minute bars (~20 sessions)
+TRAIN_DAYS = 252           # initial training; also refit on past 252 days quarterly
+RETRAIN_EVERY_DAYS = 63
+COINT_P_MAX = 0.10
+REQUIRE_COINTEGRATION = True
+HALF_SPREAD_BPS = 2.0      # modeled per side, per leg (not observed quotes)
+SLIPPAGE_BPS = 1.0        # modeled per side, per leg
+COMMISSION_PER_SHARE = 0.05
+MIN_COMMISSION = 1.0     # per leg, per order
+BORROW_APR = 0.02         # assumed short borrow; actual rates vary
+MAX_HOLD_DAYS = 60
+TZ = 'America/New_York'
+
+
+
+import json
+import databento as db
+from numba import njit
+
+# Export the frozen parameters from the original, already-run notebook first.
+PARAM_FILE = Path.home() / 'Downloads/pairs_frozen_2026-10-30.json'
+TEST_START = pd.Timestamp(START, tz=TZ)
+TEST_END = pd.Timestamp(END, tz=TZ)
+frozen = json.loads(PARAM_FILE.read_text())
+if frozen['training_end'] != '2026-10-30':
+    raise ValueError('Expected parameters from the full 3.6-year training run.')
+selected_parameters = frozen['selected_parameters']
+best_config = tuple(frozen['best_config'])
+
+# Download only if the local cache is absent. Confirm the live quote first.
+if not DATA_FILE.exists():
+    client = db.Historical(getpass("Databento API key: "))
+    quote = client.metadata.get_cost(dataset=DATASET, symbols=SYMBOLS,
+                                    schema="ohlcv-1m", start=START, end=END)
+    print(f"Estimated download cost: ${quote:,.2f}")
+    if input("Type YES to authorize download: ").strip() != "YES":
+        raise RuntimeError("Download cancelled.")
+    temp = DATA_FILE.with_name(DATA_FILE.name + ".partial")
+    client.timeseries.get_range(dataset=DATASET, symbols=SYMBOLS,
+                                schema="ohlcv-1m", start=START, end=END,
+                                path=str(temp))
+    temp.replace(DATA_FILE)
+raw = db.DBNStore.from_file(str(DATA_FILE)).to_df()[['symbol','open','close','volume']]
+
+def prepare_data(raw, symbols):
+    df = raw[['symbol', 'open', 'close', 'volume']].copy()
+    if not isinstance(df.index, pd.DatetimeIndex):
+        df.index = pd.to_datetime(df.index, utc=True)
+    elif df.index.tz is None:
+        df.index = df.index.tz_localize('UTC')
+    df.index = df.index.tz_convert(TZ)
+    df = df.between_time('09:30', '15:59')
+    df = df[df.index.dayofweek < 5]
+    for c in ['open', 'close', 'volume']:
+        df[c] = pd.to_numeric(df[c], errors='coerce')
+    df = df[(df.open > 0) & (df.close > 0) & (df.volume > 0)]
+    df = df[~df.index.to_series().isna()]
+    out = {}
+    coverage = []
+    for symbol in symbols:
+        t = df[df.symbol == symbol][['open', 'close', 'volume']].copy()
+        t = t[~t.index.duplicated(keep='last')].sort_index()
+        if t.empty:
+            coverage.append({'symbol': symbol, 'bars': 0, 'sessions': 0, 'large_daily_jump': np.nan})
+            continue
+        daily = t.groupby(t.index.date)['close'].last()
+        big_jump = float(daily.pct_change().abs().max())
+        out[symbol] = t
+        coverage.append({'symbol': symbol, 'bars': len(t), 'sessions': len(daily),
+                         'first': t.index.min().date(), 'last': t.index.max().date(),
+                         'large_daily_jump': round(big_jump, 3)})
+    return out, pd.DataFrame(coverage)
+
+
 def pair_frame(a, b, all_bars):
     left = all_bars[a][['open', 'close']].rename(columns={'open':'oa', 'close':'ca'})
     right = all_bars[b][['open', 'close']].rename(columns={'open':'ob', 'close':'cb'})
@@ -52,115 +152,460 @@ def make_pair_signals(f):
 
 
 
+
+bars, coverage = prepare_data(raw, SYMBOLS)
+del raw
+display(coverage)
+all_signals = {}
+for name, (model, args) in selected_parameters.items():
+    a,b = name.split('/')
+    if a not in bars or b not in bars:
+        raise ValueError(f'Missing stock data for {name}')
+    f = pair_frame(a,b,bars)
+    if not (f.index >= TEST_START).any():
+        raise ValueError(f'No test-period common bars for {name}')
+    TRAIN_DAYS, RETRAIN_EVERY_DAYS, Z_BARS, COINT_P_MAX = model
+    REQUIRE_COINTEGRATION = COINT_P_MAX < 1
+    # Refit on prior days only, using the frozen hyperparameters; initial history is warm-up.
+    all_signals[name], _ = make_pair_signals(f)
+    print(f"Prepared {name}", flush=True)
+
 from numba import njit
 
+# Prepare existing optimized signals
+names = list(all_signals)
+timeline = pd.DatetimeIndex(
+    sorted(set().union(*(s.index for s in all_signals.values())))
+)
+
+N = len(timeline)
+P = len(names)
+
+seconds = timeline.to_numpy(dtype="datetime64[s]").astype(np.int64)
+data = np.full((P, N, 12), np.nan)
+directions = np.zeros((P, N), dtype=np.int8)
+valid = np.zeros((P, N), dtype=np.bool_)
+params = np.zeros((P, 15))
+last_bar = np.zeros(P, dtype=np.int64)
+
+for j, name in enumerate(names):
+    s = all_signals[name]
+    model, args = selected_parameters[name]
+    params[j] = args
+
+    entry, target, stop = args[:3]
+    mode, momentum = int(args[10]), args[11]
+
+    idx = timeline.get_indexer(s.index)
+    valid[j, idx] = True
+    last_bar[j] = idx[-1]
+
+    rs = s.spread.rolling(
+        model[2], min_periods=2
+    ).std().shift(1)
+
+    data[j, idx] = np.column_stack([
+        s.oa, s.ob, s.ca, s.cb,
+        s.z, s.beta, s.alpha,
+        s["mean"], s["std"], rs,
+        s.eligible.astype(float),
+        np.log(s.ca)
+    ])
+
+    z = s.z
+    prev = z.shift(1)
+
+    eligible = (
+        s.eligible &
+        s.eligible.shift(1, fill_value=False) &
+        prev.notna() &
+        (z.abs() >= entry) &
+        (z.abs() < stop)
+    )
+
+    if mode == 0:
+        short = (z >= entry) & (prev < entry)
+        long = (z <= -entry) & (prev > -entry)
+
+    elif mode == 1:
+        short = (z >= entry) & (prev - z >= momentum)
+        long = (z <= -entry) & (z - prev >= momentum)
+
+    elif mode == 2:
+        short = z >= entry
+        long = z <= -entry
+
+    else:
+        short = (
+            (z >= entry) &
+            (z.shift(3) - z >= momentum) &
+            (z < prev)
+        )
+        long = (
+            (z <= -entry) &
+            (z - z.shift(3) >= momentum) &
+            (z > prev)
+        )
+
+    directions[j, idx] = np.where(
+        eligible & long, 1,
+        np.where(eligible & short, -1, 0)
+    )
+
+
+# Shared-capital portfolio backtester
 @njit
-def simulate(oa, ob, ca, cb, z, beta, alpha, mu, sd, rs, eligible, sec,
-             entry, target, stop, risk, hold, gross, cost, commission, minimum,
-             borrow_apr, mode, momentum, profit_bps, stop_bps, trail_bps, capture=False):
-    # All signals at completed bar; fills at next observed open.
-    ledger = np.empty((len(z)//2+1 if capture else 1, 7), dtype=np.float64)
-    qa=qb=0; pending=0; direction=0; sig=0; opened=0; count=0
-    fa=fb=ec=short=em=es=ea=eb=peak=notional=0.
-    realized=0.; reason=0
-    for i in range(len(z)):
-        if pending==2:
-            pnl=qa*(oa[i]*(1-np.sign(qa)*cost)-fa)+qb*(ob[i]*(1-np.sign(qb)*cost)-fb)-2*ec-short*borrow_apr*(sec[i]-sec[opened])/(365.25*86400)
-            realized+=pnl
+def portfolio_test(data, directions, valid, seconds,
+                   params, last_bar, capital,
+                   deadline, stagnation, improvement,
+                   activation, giveback, allocation,
+                   max_positions, compound, capture=False):
+
+    P, N, _ = data.shape
+
+    qa = np.zeros(P)
+    qb = np.zeros(P)
+
+    fa = np.zeros(P)
+    fb = np.zeros(P)
+    fees = np.zeros(P)
+    short_value = np.zeros(P)
+    gross = np.zeros(P)
+    risk_limit = np.zeros(P)
+
+    opened = np.zeros(P, dtype=np.int64)
+    age = np.zeros(P, dtype=np.int64)
+
+    signal = np.full(P, -1, dtype=np.int64)
+    pending_exit = np.zeros(P, dtype=np.int64)
+
+    peak = np.zeros(P)
+    progress_peak = np.zeros(P)
+    last_progress = np.zeros(P, dtype=np.int64)
+    ever_profitable = np.zeros(P, dtype=np.bool_)
+
+    entry_alpha = np.zeros(P)
+    entry_beta = np.zeros(P)
+    entry_mean = np.zeros(P)
+    entry_std = np.zeros(P)
+
+    realized = 0.0
+    count = 0
+
+    ledger = np.empty(
+        (N * P // 2 + P if capture else 1, 7)
+    )
+
+    for i in range(N):
+
+        # 1. Execute previously generated exits at the open
+        for j in range(P):
+
+            if not valid[j, i] or qa[j] == 0:
+                continue
+
+            if pending_exit[j] == 0 and i != last_bar[j]:
+                continue
+
+            reason = pending_exit[j]
+
+            if reason == 0:
+                reason = 12
+
+            oa, ob = data[j, i, 0], data[j, i, 1]
+            cost = params[j, 6]
+
+            elapsed = seconds[i] - seconds[opened[j]]
+
+            pnl = (
+                qa[j] * (oa * (1 - np.sign(qa[j]) * cost) - fa[j]) +
+                qb[j] * (ob * (1 - np.sign(qb[j]) * cost) - fb[j])
+                - fees[j]
+                - short_value[j] * params[j, 9]
+                * elapsed / (365.25 * 86400)
+            )
+
+            realized += pnl
+
             if capture:
-                ledger[count,0]=opened; ledger[count,1]=i; ledger[count,2]=qa; ledger[count,3]=qb; ledger[count,4]=pnl; ledger[count,5]=reason; ledger[count,6]=sig
-            count+=1; qa=qb=0
-        elif pending==1 and sec[i]-sec[sig]==60:
-            b=beta[sig]; r=rs[sig]
-            if np.isfinite(r) and r>0 and b>0 and sd[sig]>0:
-                na=int(max(0,np.floor(min(gross/(oa[i]*(1+b)),risk/max(oa[i]*max(stop-abs(z[sig]),.5)*r,1e-9)))))
-                nb=int(max(0,np.round(na*oa[i]*b/ob[i])))
-                while na>0 and nb>0 and na*oa[i]+nb*ob[i]>gross:
-                    na-=1; nb=int(np.round(na*oa[i]*b/ob[i]))
-                if na>0 and nb>0:
-                    qa=direction*na; qb=-direction*nb; opened=i
-                    fa=oa[i]*(1+np.sign(qa)*cost); fb=ob[i]*(1+np.sign(qb)*cost)
-                    ec=max(minimum,commission*abs(qa))+max(minimum,commission*abs(qb))
-                    short=-min(qa,0)*oa[i]-min(qb,0)*ob[i]
-                    em=mu[sig]; es=sd[sig]; ea=alpha[sig]; eb=b
-                    notional=na*oa[i]+nb*ob[i]; peak=0.
-        pending=0
-        if qa!=0:
-            mtm=qa*(ca[i]*(1-np.sign(qa)*cost)-fa)+qb*(cb[i]*(1-np.sign(qb)*cost)-fb)-2*ec-short*borrow_apr*(sec[i]-sec[opened])/(365.25*86400)
-            bp=10000*mtm/notional; peak=max(peak,bp)
-            fixed=(np.log(ca[i])-ea-eb*np.log(cb[i])-em)/es
-            reason=0
-            if mtm<=-risk: reason=1
-            elif np.isfinite(z[i]) and direction*z[i]<=-stop: reason=2
-            elif np.isfinite(fixed) and direction*fixed>=-target: reason=3
-            elif hold>0 and sec[i]-sec[opened]>=hold*60: reason=4
-            elif not eligible[i]: reason=5
-            elif profit_bps>0 and bp>=profit_bps: reason=6
-            elif stop_bps>0 and bp<=-stop_bps: reason=7
-            elif trail_bps>0 and peak>=trail_bps and peak-bp>=trail_bps: reason=8
-            if i+1<len(z) and reason: pending=2
-        elif i>0 and i+1<len(z) and eligible[i] and eligible[i-1] and np.isfinite(z[i]) and np.isfinite(z[i-1]) and entry<=abs(z[i])<stop:
-            direction=0
-            if mode==0:
-                direction=-1 if z[i]>=entry and z[i-1]<entry else (1 if z[i]<=-entry and z[i-1]>-entry else 0)
-            elif mode==1:
-                direction=-1 if z[i]>=entry and z[i-1]-z[i]>=momentum else (1 if z[i]<=-entry and z[i]-z[i-1]>=momentum else 0)
-            elif mode==2:
-                direction=-1 if z[i]>=entry else 1
-            elif i>=3 and np.isfinite(z[i-3]):
-                direction=-1 if z[i]>=entry and z[i-3]-z[i]>=momentum and z[i]<z[i-1] else (1 if z[i]<=-entry and z[i]-z[i-3]>=momentum and z[i]>z[i-1] else 0)
-            if direction!=0: pending=1; sig=i
+                ledger[count, 0] = j
+                ledger[count, 1] = opened[j]
+                ledger[count, 2] = i
+                ledger[count, 3] = qa[j]
+                ledger[count, 4] = qb[j]
+                ledger[count, 5] = pnl
+                ledger[count, 6] = reason
+
+            count += 1
+
+            qa[j] = 0
+            qb[j] = 0
+            gross[j] = 0
+            pending_exit[j] = 0
+
+        # 2. Calculate available capital
+        equity = capital + realized if compound else capital
+        used = gross.sum()
+        active = np.count_nonzero(qa)
+
+        # 3. Rank competing entry signals
+        for _ in range(P):
+
+            best_j = -1
+            best_score = -1.0
+
+            for j in range(P):
+
+                k = signal[j]
+
+                if k < 0 or not valid[j, i]:
+                    continue
+
+                if qa[j] != 0 or seconds[i] - seconds[k] != 60:
+                    signal[j] = -1
+                    continue
+
+                score = abs(data[j, k, 4]) / params[j, 0]
+
+                if score > best_score:
+                    best_score = score
+                    best_j = j
+
+            if best_j == -1:
+                break
+
+            j = best_j
+            k = signal[j]
+            signal[j] = -1
+
+            if active >= max_positions or i == last_bar[j]:
+                continue
+
+            available = equity - used
+            budget = min(available, equity * allocation)
+
+            if budget <= 0:
+                continue
+
+            oa, ob = data[j, i, 0], data[j, i, 1]
+
+            beta = data[j, k, 5]
+            r = data[j, k, 9]
+            z = data[j, k, 4]
+
+            if not np.isfinite(r) or r <= 0 or beta <= 0:
+                continue
+
+            if data[j, k, 8] <= 0:
+                continue
+
+            # Scale the original risk allowance with position size
+            risk = params[j, 3] * budget / params[j, 5]
+
+            na = int(max(0, np.floor(min(
+                budget / (oa * (1 + beta)),
+                risk / max(
+                    oa * max(params[j, 2] - abs(z), 0.5) * r,
+                    1e-9
+                )
+            ))))
+
+            nb = int(max(0, np.round(na * oa * beta / ob)))
+
+            while na > 0 and nb > 0 and na * oa + nb * ob > budget:
+                na -= 1
+                nb = int(np.round(na * oa * beta / ob))
+
+            if na <= 0 or nb <= 0:
+                continue
+
+            direction = directions[j, k]
+            cost = params[j, 6]
+
+            qa[j] = direction * na
+            qb[j] = -direction * nb
+
+            fa[j] = oa * (1 + np.sign(qa[j]) * cost)
+            fb[j] = ob * (1 + np.sign(qb[j]) * cost)
+
+            fees[j] = 2 * (
+                max(params[j, 8], params[j, 7] * na) +
+                max(params[j, 8], params[j, 7] * nb)
+            )
+
+            short_value[j] = (
+                -min(qa[j], 0) * oa - min(qb[j], 0) * ob
+            )
+
+            gross[j] = na * oa + nb * ob
+            risk_limit[j] = risk
+
+            opened[j] = i
+            age[j] = 0
+
+            peak[j] = 0
+            progress_peak[j] = 0
+            last_progress[j] = 0
+            ever_profitable[j] = False
+
+            entry_alpha[j] = data[j, k, 6]
+            entry_beta[j] = beta
+            entry_mean[j] = data[j, k, 7]
+            entry_std[j] = data[j, k, 8]
+
+            used += gross[j]
+            active += 1
+
+        # 4. Evaluate positions using completed bars
+        for j in range(P):
+
+            if not valid[j, i]:
+                continue
+
+            if qa[j] == 0:
+
+                if i < last_bar[j]:
+                    if directions[j, i] != 0:
+                        signal[j] = i
+
+                continue
+
+            age[j] += 1
+
+            ca, cb = data[j, i, 2], data[j, i, 3]
+            cost = params[j, 6]
+
+            elapsed = seconds[i] - seconds[opened[j]]
+
+            mtm = (
+                qa[j] * (ca * (1 - np.sign(qa[j]) * cost) - fa[j]) +
+                qb[j] * (cb * (1 - np.sign(qb[j]) * cost) - fb[j])
+                - fees[j]
+                - short_value[j] * params[j, 9]
+                * elapsed / (365.25 * 86400)
+            )
+
+            bp = 10000 * mtm / gross[j]
+
+            direction = np.sign(qa[j])
+            z = data[j, i, 4]
+
+            fixed = (
+                data[j, i, 11]
+                - entry_alpha[j]
+                - entry_beta[j] * np.log(cb)
+                - entry_mean[j]
+            ) / entry_std[j]
+
+            peak[j] = max(peak[j], bp)
+
+            if mtm > 0:
+                ever_profitable[j] = True
+
+            if bp >= progress_peak[j] + improvement:
+                progress_peak[j] = bp
+                last_progress[j] = age[j]
+
+            reason = 0
+
+            # Original risk and exit conditions
+            if mtm <= -risk_limit[j]:
+                reason = 1
+
+            #elif np.isfinite(z) and direction * z <= -params[j, 2]:
+                #reason = 2
+
+            elif np.isfinite(fixed) and direction * fixed >= -params[j, 1]:
+                reason = 3
+
+            elif params[j, 4] > 0 and elapsed >= params[j, 4] * 60:
+                reason = 4
+
+            elif data[j, i, 10] == 0:
+                reason = 5
+
+            elif params[j, 12] > 0 and bp >= params[j, 12]:
+                reason = 6
+
+            elif params[j, 13] > 0 and bp <= -params[j, 13]:
+                reason = 7
+
+            elif (
+                params[j, 14] > 0 and
+                peak[j] >= params[j, 14] and
+                peak[j] - bp >= params[j, 14]
+            ):
+                reason = 8
+
+            # New conditional exit features
+            elif (
+                deadline > 0 and
+                age[j] >= deadline and
+                not ever_profitable[j]
+            ):
+                reason = 9
+
+            elif (
+                stagnation > 0 and
+                age[j] - last_progress[j] >= stagnation
+            ):
+                reason = 10
+
+            elif (
+                activation > 0 and
+                peak[j] >= activation and
+                peak[j] - bp >= peak[j] * giveback
+            ):
+                reason = 11
+
+            if reason != 0:
+                pending_exit[j] = reason
+
     return realized, count, ledger[:count] if capture else ledger[:0]
 
 
-# Full-sample optimization: deliberately biased parameter selection, never future-bar signals.
-# Eight disjoint pairs, each capped at 12.5% of starting capital, so gross <= $100k at entry.
-from itertools import product
-rng=np.random.default_rng(42)
-MODEL_BATCHES=100
-TRIALS_PER_MODEL=180
-all_signals={}; selected_parameters={}; all_trades=[]
-reasons={1:'HARD LOSS',2:'Z STOP',3:'MEAN REVERSION',4:'TIME STOP',5:'RELATIONSHIP / DATA INVALID',6:'PROFIT TARGET',7:'PRICE STOP',8:'TRAILING STOP'}
-models=list(product([10,21,42,63,126,189,252],[5,10,21,42,63],[15,30,60,120,390,780,1170,1950,3900,7410],[.05,.1,.25,.5,1.]))
 
-def search_pair(name,f):
-    global TRAIN_DAYS, RETRAIN_EVERY_DAYS, Z_BARS, COINT_P_MAX, REQUIRE_COINTEGRATION
-    baseline=(252,63,7410,.1)
-    configs=[baseline]+[models[i] for i in rng.choice(len(models),MODEL_BATCHES-1,replace=False)]
-    best=0.; best_s=None; best_args=None; best_model=None
-    for model in configs:
-        TRAIN_DAYS, RETRAIN_EVERY_DAYS, Z_BARS, COINT_P_MAX=model
-        REQUIRE_COINTEGRATION=COINT_P_MAX<1
-        s,_=make_pair_signals(f)
-        if not (s.eligible & s.z.notna()).any(): continue
-        arr=tuple(s[c].to_numpy(dtype=float) for c in ['oa','ob','ca','cb','z','beta','alpha','mean','std'])
-        rs=s.spread.rolling(Z_BARS,min_periods=2).std().shift(1).to_numpy()
-        data=(*arr,rs,s.eligible.to_numpy(dtype=bool),s.index.to_numpy(dtype='datetime64[s]').astype(np.int64))
-        candidates=[(2.5,.25,4.5,.01,0,0,0.,0.,0.,0.)]
-        for _ in range(TRIALS_PER_MODEL):
-            entry=float(rng.choice([.5,.75,1,1.25,1.5,1.75,2,2.25,2.5,3,3.5,4]))
-            target=float(rng.choice([-1,-.5,0,.25,.5,.75,1,1.5]))
-            if target>=entry: target=0.
-            candidates.append((entry,target,entry+float(rng.choice([.5,1,1.5,2,3,5,8])),float(rng.choice([.0025,.005,.01,.02,.04])),int(rng.choice([0,5,10,15,30,60,120,240,390,1440,4320,7200,14400,28800,86400,172800])),int(rng.integers(0,4)),float(rng.choice([.02,.05,.1,.2,.35,.5])),float(rng.choice([0,0,10,20,40,80,150,300])),float(rng.choice([0,0,15,30,60,120,250])),float(rng.choice([0,0,10,25,50,100]))))
-        for entry,target,stop,risk,hold,mode,mom,profit,loss,trail in candidates:
-            args=(entry,target,stop,INITIAL_CAPITAL*risk,hold,INITIAL_CAPITAL*MAX_GROSS_PER_PAIR,(HALF_SPREAD_BPS+SLIPPAGE_BPS)/10000,COMMISSION_PER_SHARE,MIN_COMMISSION,BORROW_APR,mode,mom,profit,loss,trail)
-            pnl,count,_=simulate(*data,*args)
-            if count and pnl>best:
-                best=pnl; best_s=s; best_args=args; best_model=model; best_data=data
-    if best_s is None: return pd.DataFrame(),None,None
-    pnl,count,rows=simulate(*best_data,*best_args,True)
-    assert abs(pnl-best)<1e-6
-    ledger=[]
-    for op,cl,qa,qb,pnl,reason,sig in rows:
-        op=int(op); cl=int(cl)
-        ledger.append(dict(pair=name,entry=best_s.index[op],exit=best_s.index[cl],qty_a=int(qa),qty_b=int(qb),net_pnl=pnl,exit_reason=reasons[int(reason)],calendar_days=(best_s.index[cl]-best_s.index[op]).total_seconds()/86400))
-    return pd.DataFrame(ledger),best_s,(best_model,best_args)
+# Keep only test-period bars in the simulation; start with no positions.
+mask = (timeline >= TEST_START) & (timeline < TEST_END)
+timeline = timeline[mask]
+seconds = seconds[mask]
+data = np.ascontiguousarray(data[:, mask, :])
+directions = np.ascontiguousarray(directions[:, mask])
+valid = np.ascontiguousarray(valid[:, mask])
+if len(timeline) < 2:
+    raise ValueError('Not enough test data.')
+last_bar = np.array([np.flatnonzero(v)[-1] for v in valid], dtype=np.int64)
+inputs = (data, directions, valid, seconds, params, last_bar, INITIAL_CAPITAL)
+pnl, count, rows = portfolio_test(*inputs, *best_config, True)
 
-for a,b in PAIRS:
-    if a not in bars or b not in bars: continue
-    if coverage.set_index('symbol').loc[[a,b],'large_daily_jump'].max()>.25: continue
-    name=f'{a}/{b}'
-    t,s,params=search_pair(name,pair_frame(a,b,bars))
-    if not t.empty:
-        all_signals[name]=s; selected_parameters[name]=params; all_trades.append(t)
-trades=pd.concat(all_trades,ignore_index=True) if all_trades else pd.DataFrame()
+exit_reasons = {
+    1: "HARD LOSS",
+    2: "Z STOP",
+    3: "MEAN REVERSION",
+    4: "TIME STOP",
+    5: "RELATIONSHIP / DATA INVALID",
+    6: "PROFIT TARGET",
+    7: "PRICE STOP",
+    8: "TRAILING STOP",
+    9: "FAILED TO BECOME PROFITABLE",
+    10: "STAGNATION",
+    11: "PROFIT PROTECTION",
+    12: "END OF BACKTEST"
+}
+
+trades = pd.DataFrame([
+    {
+        "pair": names[int(j)],
+        "entry": timeline[int(op)],
+        "exit": timeline[int(cl)],
+        "qty_a": int(a),
+        "qty_b": int(b),
+        "net_pnl": profit,
+        "exit_reason": exit_reasons[int(reason)],
+        "calendar_days": (
+            seconds[int(cl)] - seconds[int(op)]
+        ) / 86400
+    }
+    for j, op, cl, a, b, profit, reason in rows
+])
+
