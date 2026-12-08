@@ -12,3 +12,5 @@ A statistical arbitrage strategy using one-minute equity data from Databento acr
 This project intentionally overfits historical data to explore the potential profitability of pairs trading under extensive parameter optimization. Trading signals use historical information, but parameter selection introduces hindsight bias.
 
 Results are for research purposes and are not representative of expected live trading performance.
++$6.8k over 5 years of an unrelated dataset
++$28k over 3 year dataset for which the algorithm was overfit
